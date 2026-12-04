@@ -9,6 +9,7 @@ import (
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
 	"registration-saga-service/config"
 	app "registration-saga-service/internal/application"
+	"registration-saga-service/internal/domain"
 	eventbroker "registration-saga-service/internal/presentation/event_broker"
 )
 
@@ -131,6 +132,13 @@ func (s *resultSubscriber) mail(ctx context.Context, _ string, p []byte) error {
 		return err
 	}
 	err := s.service.HandleMailSendResult(ctx, app.MailSendResult(r))
+	if errors.Is(err, domain.ErrSessionNotFound) {
+		// A mail result can outlive its registration session in Kafka. There is
+		// no saga state to update or recover in that case, so retrying it only
+		// replays an orphan record and delays results for active registrations.
+		s.log.Warn("ignoring mail result for missing registration session", logging.String("session_id", r.SessionID))
+		return nil
+	}
 	if err != nil {
 		s.log.Error("mail result handler failed", logging.String("session_id", r.SessionID), logging.Err(err))
 	} else {

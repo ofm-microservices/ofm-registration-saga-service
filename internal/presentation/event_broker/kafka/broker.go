@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -27,6 +28,7 @@ type broker struct {
 	migrationMapper   MigrationEventMapper
 	mu                sync.Mutex
 	readers           []*kafka.Reader
+	retryWorkers      resilience.KafkaRetryQueueWorkers
 }
 
 // NewBroker constructs the Kafka broker used by registration-saga-service.
@@ -51,7 +53,7 @@ func (b *broker) Publish(ctx context.Context, subject string, payload []byte) er
 	w := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: subject, Balancer: &kafka.Hash{}, BatchSize: 100, BatchTimeout: 50 * time.Millisecond, AllowAutoTopicCreation: true}
 	defer w.Close()
 	transportkafka.Published(subject, enveloped)
-	return w.WriteMessages(ctx, kafka.Message{Key: eventKey(enveloped), Value: enveloped, Headers: kafkaHeaders(ctx)})
+	return w.WriteMessages(ctx, kafka.Message{Key: eventKey(payload), Value: enveloped, Headers: kafkaHeaders(ctx)})
 }
 
 // PublishRealtime publishes a client-visible notification to the shared
@@ -60,7 +62,26 @@ func (b *broker) PublishRealtime(ctx context.Context, payload []byte) error {
 	return b.Publish(ctx, "realtime", payload)
 }
 
-func eventKey(payload []byte) []byte { key := sha256.Sum256(payload); return key[:] }
+func eventKey(payload []byte) []byte {
+	var aggregate struct {
+		AggregateID string `json:"aggregate_id"`
+		SessionID   string `json:"session_id"`
+		OrderID     string `json:"order_id"`
+		UserID      string `json:"user_id"`
+		GigID       string `json:"gig_id"`
+		ClientID    string `json:"client_id"`
+		ID          string `json:"id"`
+	}
+	if json.Unmarshal(payload, &aggregate) == nil {
+		for _, id := range []string{aggregate.AggregateID, aggregate.SessionID, aggregate.OrderID, aggregate.UserID, aggregate.GigID, aggregate.ClientID, aggregate.ID} {
+			if strings.TrimSpace(id) != "" {
+				return []byte(id)
+			}
+		}
+	}
+	key := sha256.Sum256(payload)
+	return key[:]
+}
 
 func kafkaHeaders(ctx context.Context) []kafka.Header {
 	headers := make([]kafka.Header, 0, 5)
@@ -82,112 +103,67 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 	if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
 		group = "registration-saga-service-recovery"
 	}
-	go func() {
-		_ = (resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}).Run(ctx)
-	}()
-	r := kafka.NewReader(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: group, MinBytes: 1, MaxBytes: 10e6, MaxWait: 50 * time.Millisecond})
+	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: group, MinBytes: 1, MaxBytes: 10e6, MaxWait: 50 * time.Millisecond}))
 	b.mu.Lock()
 	b.readers = append(b.readers, r)
 	b.mu.Unlock()
 	defer r.Close()
-	workerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan kafka.Message, 32)
-	errs := make(chan error, 1)
-	var workers sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for {
-				select {
-				case <-workerCtx.Done():
-					return
-				case msg := <-jobs:
-					attempts := retryAttempt(msg.Headers)
-					payload, _, unwrapErr := commonevents.Unwrap(msg.Value)
-					var handlerErr error
-					if unwrapErr != nil {
-						handlerErr = unwrapErr
-					} else {
-						transportkafka.Consumed(cfg.Subject, msg.Partition, msg.Offset, attempts, payload)
-						if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
-							payload = msg.Value
-						}
-						handlerErr = handler(kafkaprop.Context(workerCtx, msg.Headers), cfg.Subject, payload)
-					}
-					if handlerErr != nil {
-						var permanent resilience.PermanentError
-						if !errors.As(handlerErr, &permanent) && attempts < resilience.DefaultRetryPolicy.MaxAttempts {
-							writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: resilience.RetryTopic(group), WriteTimeout: 5 * time.Second}
-							queueErr := (resilience.KafkaRetryQueue{Writer: writer}).Enqueue(workerCtx, msg, cfg.Subject, attempts+1, handlerErr)
-							_ = writer.Close()
-							if queueErr != nil {
-								select {
-								case errs <- queueErr:
-								default:
-								}
-								cancel()
-								return
-							}
-							continue
-						}
-						payload, marshalErr := resilience.MarshalDLQ(resilience.DLQRecord{OriginalKey: msg.Key, OriginalValue: msg.Value, OriginalTopic: cfg.Subject, OriginalPartition: msg.Partition, OriginalOffset: msg.Offset, Attempts: attempts, ErrorClass: fmt.Sprintf("%T", handlerErr), Error: handlerErr.Error(), FailedAt: time.Now().UTC()})
-						if marshalErr != nil {
-							select {
-							case errs <- marshalErr:
-							default:
-							}
-							cancel()
-							return
-						}
-						writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: b.deadLetter, WriteTimeout: 5 * time.Second, AllowAutoTopicCreation: true}
-						writeCtx, writeCancel := context.WithTimeout(workerCtx, 5*time.Second)
-						dlqErr := writer.WriteMessages(writeCtx, kafka.Message{Key: msg.Key, Value: payload, Headers: msg.Headers})
-						writeCancel()
-						_ = writer.Close()
-						if dlqErr != nil {
-							select {
-							case errs <- dlqErr:
-							default:
-							}
-							cancel()
-							return
-						}
-						sharedmetrics.IncKafkaDLQ(b.deadLetter)
-					}
-					if commitErr := r.CommitMessages(workerCtx, msg); commitErr != nil {
-						select {
-						case errs <- commitErr:
-						default:
-						}
-						cancel()
-						return
-					}
-				}
+	return consumeInOrder(ctx, r, func(workerCtx context.Context, msg kafka.Message) error {
+		attempts := retryAttempt(msg.Headers)
+		payload, _, unwrapErr := commonevents.Unwrap(msg.Value)
+		handlerErr := unwrapErr
+		if unwrapErr == nil {
+			transportkafka.Consumed(cfg.Subject, msg.Partition, msg.Offset, attempts, payload)
+			if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
+				payload = msg.Value
 			}
-		}()
-	}
-	defer func() { close(jobs); workers.Wait() }()
-	for {
-		msg, err := r.FetchMessage(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			select {
-			case workerErr := <-errs:
-				return workerErr
-			default:
-				return err
-			}
+			handlerErr = handler(kafkaprop.Context(workerCtx, msg.Headers), cfg.Subject, payload)
 		}
-		select {
-		case jobs <- msg:
-		case workerErr := <-errs:
-			return workerErr
-		case <-ctx.Done():
-			return ctx.Err()
+		if handlerErr == nil {
+			return nil
+		}
+
+		var permanent resilience.PermanentError
+		if !errors.As(handlerErr, &permanent) && attempts < resilience.DefaultRetryPolicy.MaxAttempts {
+			writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: resilience.RetryTopic(group), WriteTimeout: 5 * time.Second}
+			queueErr := (resilience.KafkaRetryQueue{Writer: writer}).Enqueue(workerCtx, msg, cfg.Subject, attempts+1, handlerErr)
+			_ = writer.Close()
+			return queueErr
+		}
+
+		dlqPayload, marshalErr := resilience.MarshalDLQ(resilience.DLQRecord{OriginalKey: msg.Key, OriginalValue: msg.Value, OriginalTopic: cfg.Subject, OriginalPartition: msg.Partition, OriginalOffset: msg.Offset, Attempts: attempts, ErrorClass: fmt.Sprintf("%T", handlerErr), Error: handlerErr.Error(), FailedAt: time.Now().UTC()})
+		if marshalErr != nil {
+			return marshalErr
+		}
+		writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: b.deadLetter, WriteTimeout: 5 * time.Second, AllowAutoTopicCreation: true}
+		writeCtx, writeCancel := context.WithTimeout(workerCtx, 5*time.Second)
+		dlqErr := writer.WriteMessages(writeCtx, kafka.Message{Key: msg.Key, Value: dlqPayload, Headers: msg.Headers})
+		writeCancel()
+		_ = writer.Close()
+		if dlqErr == nil {
+			sharedmetrics.IncKafkaDLQ(b.deadLetter)
+		}
+		return dlqErr
+	})
+}
+
+type messageReader interface {
+	FetchMessage(context.Context) (kafka.Message, error)
+	CommitMessages(context.Context, ...kafka.Message) error
+}
+
+func consumeInOrder(ctx context.Context, reader messageReader, handle func(context.Context, kafka.Message) error) error {
+	for {
+		message, err := reader.FetchMessage(ctx)
+		if err != nil {
+			return err
+		}
+		if err := handle(ctx, message); err != nil {
+			return err
+		}
+		if err := reader.CommitMessages(ctx, message); err != nil {
+			return err
 		}
 	}
 }
