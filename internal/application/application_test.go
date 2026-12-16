@@ -677,7 +677,9 @@ var _ = Describe("RegistrationService", func() {
 			done := make(chan struct{})
 
 			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}).Return(&domain.Step{}, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyActivateUser).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending}).Return(&domain.Step{}, nil)
 			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusVerifyingEmail).Return(nil)
 			emailChecker.EXPECT().VerifyRegistrationEmail(gomock.Any(), "user-1", "123456").Return(nil)
@@ -706,11 +708,42 @@ var _ = Describe("RegistrationService", func() {
 			Eventually(done).Should(BeClosed())
 		})
 
+		It("resumes when a timed-out request already persisted the verification step", func() {
+			svc := newService()
+			svc.mapr = mapr
+			session := &domain.Session{SessionID: "session-1", ClientID: "client-1", UserID: "user-1", Status: domain.SessionStatusCodeSent}
+			done := make(chan struct{})
+
+			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(&domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyActivateUser).Return(nil, domain.ErrStepNotFound)
+			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending}).Return(&domain.Step{}, nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusVerifyingEmail).Return(nil)
+			emailChecker.EXPECT().VerifyRegistrationEmail(gomock.Any(), "user-1", "123456").Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode, domain.StepStatusCompleted).Return(nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusActivatingUser).Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyActivateUser, domain.StepStatusInProgress).Return(nil)
+			usernameChecker.EXPECT().ActivateUser(gomock.Any(), "user-1").Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyActivateUser, domain.StepStatusCompleted).Return(nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusCompleted).Return(nil)
+			mapr.EXPECT().ToRegistrationCompletedEventPayload(*session).Return([]byte(`{"status":"completed"}`), nil)
+			broker.EXPECT().Publish(gomock.Any(), natsCfg.RegistrationCompletedSubject, []byte(`{"status":"completed"}`)).DoAndReturn(func(context.Context, string, []byte) error {
+				close(done)
+				return nil
+			})
+
+			result, err := svc.VerifyEmail(context.Background(), domain.VerifyEmailParams{SessionID: "session-1", ClientID: "client-1", Code: "123456"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Status).To(Equal(domain.SessionStatusVerifyingEmail))
+			Eventually(done).Should(BeClosed())
+		})
+
 		It("returns setup failures before async verification starts", func() {
 			svc := newService()
 			session := &domain.Session{SessionID: "session-1", ClientID: "client-1", Status: domain.SessionStatusCodeSent}
 
 			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}).Return(nil, errors.New("step failed"))
 
 			result, err := svc.VerifyEmail(context.Background(), domain.VerifyEmailParams{
@@ -1076,6 +1109,63 @@ var _ = Describe("RegistrationService", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(result).NotTo(BeNil())
 			Expect(result.Status).To(Equal("conflict"))
+		})
+
+		It("returns an email conflict when auth reports an existing active credential", func() {
+			svc := newService()
+			svc.mapr = mapr
+
+			sessions.EXPECT().GetByEmail(gomock.Any(), "alex@example.com").Return(nil, domain.ErrSessionNotFound)
+			sessions.EXPECT().GetByUsername(gomock.Any(), "alex").Return(nil, domain.ErrSessionNotFound)
+			mapr.EXPECT().ToIncompleteConflictResult(nil, nil).Return(nil)
+			emailChecker.EXPECT().ExistsByEmail(gomock.Any(), "alex@example.com").Return(true, nil)
+			usernameChecker.EXPECT().ExistsByUsername(gomock.Any(), "alex").Return(false, nil)
+			mapr.EXPECT().ToCompletedConflictResult(true, false).Return(&domain.StartRegistrationResult{
+				Status:        "conflict",
+				EmailTaken:    true,
+				UsernameTaken: false,
+			})
+
+			result, err := svc.Start(context.Background(), domain.StartRegistrationParams{
+				Email: "alex@example.com", Username: "alex", Password: "password123",
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).NotTo(BeNil())
+			Expect(result.Status).To(Equal("conflict"))
+			Expect(result.EmailTaken).To(BeTrue())
+		})
+
+		It("continues when auth reports no active credential after a failed registration was excluded", func() {
+			svc := newService()
+			svc.mapr = mapr
+
+			sessions.EXPECT().GetByEmail(gomock.Any(), "alex@example.com").Return(nil, domain.ErrSessionNotFound)
+			sessions.EXPECT().GetByUsername(gomock.Any(), "alex").Return(nil, domain.ErrSessionNotFound)
+			mapr.EXPECT().ToIncompleteConflictResult(nil, nil).Return(nil)
+			emailChecker.EXPECT().ExistsByEmail(gomock.Any(), "alex@example.com").Return(false, nil)
+			usernameChecker.EXPECT().ExistsByUsername(gomock.Any(), "alex").Return(false, nil)
+			mapr.EXPECT().ToCompletedConflictResult(false, false).Return(nil)
+			sessions.EXPECT().Create(gomock.Any(), gomock.AssignableToTypeOf(domain.Session{})).DoAndReturn(func(_ context.Context, session domain.Session) (*domain.Session, error) { return &session, nil })
+			steps.EXPECT().Create(gomock.Any(), gomock.Any()).Times(3).Return(&domain.Step{}, nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), gomock.Any(), domain.SessionStatusInProgress).Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), gomock.Any(), domain.StepKeyUserCreateProfile, domain.StepStatusInProgress).Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), gomock.Any(), domain.StepKeyAuthCreatePending, domain.StepStatusInProgress).Return(nil)
+			mapr.EXPECT().ToUserCreateCommandPayload(gomock.Any(), "Alex", "Doe").Return([]byte(`{"kind":"user"}`), nil)
+			broker.EXPECT().Publish(gomock.Any(), natsCfg.UserCreateSubject, gomock.Any()).Return(nil)
+			mapr.EXPECT().ToAuthCreatePendingCommandPayload(gomock.Any(), "alex@example.com", gomock.Any()).Return([]byte(`{"kind":"auth"}`), nil)
+			broker.EXPECT().Publish(gomock.Any(), natsCfg.AuthCreatePendingSubject, gomock.Any()).Return(nil)
+
+			result, err := svc.Start(context.Background(), domain.StartRegistrationParams{
+				Email: "alex@example.com", Username: "alex", Password: "password123", FirstName: "Alex", Surname: "Doe",
+			})
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result).NotTo(BeNil())
+			Eventually(func() bool {
+				time.Sleep(20 * time.Millisecond)
+				return true
+			}).Should(BeTrue())
 		})
 
 		It("creates saga state and dispatches the initial commands", func() {

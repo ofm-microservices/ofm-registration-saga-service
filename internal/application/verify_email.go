@@ -51,11 +51,30 @@ func (s *registrationService) VerifyEmail(ctx context.Context, params domain.Ver
 		return nil, domain.ErrInvalidStatus
 	}
 
-	if _, err := s.steps.Create(ctx, domain.Step{SessionID: session.SessionID, StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}); err != nil {
+	verifyStep, err := s.steps.GetByKey(ctx, session.SessionID, domain.StepKeyVerifyEmailCode)
+	if errors.Is(err, domain.ErrStepNotFound) {
+		verifyStep, err = s.steps.Create(ctx, domain.Step{SessionID: session.SessionID, StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress})
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	if _, err := s.steps.Create(ctx, domain.Step{SessionID: session.SessionID, StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending}); err != nil {
+	if verifyStep.Status == domain.StepStatusFailed {
+		return nil, domain.ErrInvalidStatus
+	}
+
+	activateStep, err := s.steps.GetByKey(ctx, session.SessionID, domain.StepKeyActivateUser)
+	if errors.Is(err, domain.ErrStepNotFound) {
+		activateStep, err = s.steps.Create(ctx, domain.Step{SessionID: session.SessionID, StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending})
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
+	}
+	if activateStep.Status == domain.StepStatusFailed {
+		return nil, domain.ErrInvalidStatus
 	}
 	if err := s.sessions.UpdateStatus(ctx, session.SessionID, domain.SessionStatusVerifyingEmail); err != nil {
 		return nil, err
