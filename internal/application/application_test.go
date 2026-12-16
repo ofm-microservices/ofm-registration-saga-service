@@ -677,7 +677,9 @@ var _ = Describe("RegistrationService", func() {
 			done := make(chan struct{})
 
 			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}).Return(&domain.Step{}, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyActivateUser).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending}).Return(&domain.Step{}, nil)
 			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusVerifyingEmail).Return(nil)
 			emailChecker.EXPECT().VerifyRegistrationEmail(gomock.Any(), "user-1", "123456").Return(nil)
@@ -706,11 +708,42 @@ var _ = Describe("RegistrationService", func() {
 			Eventually(done).Should(BeClosed())
 		})
 
+		It("resumes when a timed-out request already persisted the verification step", func() {
+			svc := newService()
+			svc.mapr = mapr
+			session := &domain.Session{SessionID: "session-1", ClientID: "client-1", UserID: "user-1", Status: domain.SessionStatusCodeSent}
+			done := make(chan struct{})
+
+			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(&domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyActivateUser).Return(nil, domain.ErrStepNotFound)
+			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyActivateUser, Status: domain.StepStatusPending}).Return(&domain.Step{}, nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusVerifyingEmail).Return(nil)
+			emailChecker.EXPECT().VerifyRegistrationEmail(gomock.Any(), "user-1", "123456").Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode, domain.StepStatusCompleted).Return(nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusActivatingUser).Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyActivateUser, domain.StepStatusInProgress).Return(nil)
+			usernameChecker.EXPECT().ActivateUser(gomock.Any(), "user-1").Return(nil)
+			steps.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.StepKeyActivateUser, domain.StepStatusCompleted).Return(nil)
+			sessions.EXPECT().UpdateStatus(gomock.Any(), "session-1", domain.SessionStatusCompleted).Return(nil)
+			mapr.EXPECT().ToRegistrationCompletedEventPayload(*session).Return([]byte(`{"status":"completed"}`), nil)
+			broker.EXPECT().Publish(gomock.Any(), natsCfg.RegistrationCompletedSubject, []byte(`{"status":"completed"}`)).DoAndReturn(func(context.Context, string, []byte) error {
+				close(done)
+				return nil
+			})
+
+			result, err := svc.VerifyEmail(context.Background(), domain.VerifyEmailParams{SessionID: "session-1", ClientID: "client-1", Code: "123456"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Status).To(Equal(domain.SessionStatusVerifyingEmail))
+			Eventually(done).Should(BeClosed())
+		})
+
 		It("returns setup failures before async verification starts", func() {
 			svc := newService()
 			session := &domain.Session{SessionID: "session-1", ClientID: "client-1", Status: domain.SessionStatusCodeSent}
 
 			sessions.EXPECT().GetByID(gomock.Any(), "session-1").Return(session, nil)
+			steps.EXPECT().GetByKey(gomock.Any(), "session-1", domain.StepKeyVerifyEmailCode).Return(nil, domain.ErrStepNotFound)
 			steps.EXPECT().Create(gomock.Any(), domain.Step{SessionID: "session-1", StepKey: domain.StepKeyVerifyEmailCode, Status: domain.StepStatusInProgress}).Return(nil, errors.New("step failed"))
 
 			result, err := svc.VerifyEmail(context.Background(), domain.VerifyEmailParams{
